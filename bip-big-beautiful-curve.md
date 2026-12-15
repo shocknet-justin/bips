@@ -7,7 +7,7 @@
   Type: Specification
   Assigned: ?
   License: BSD-2-Clause
-  Version: 0.4.1
+  Version: 0.4.2
   Requires: 141, 341, 342, 350
 ```
 
@@ -29,7 +29,7 @@ In early December 2026, speculation circulated that an unpublished classical att
 
 An unpublished rumor is enough reason to design a migration path. It is not enough reason to activate one. The stronger case for this work is that Bitcoin should have a reviewed, implemented, classical-only upgrade ready before a material breakthrough is published—separately from post-quantum proposals.
 
-Approximate remaining security if discrete-log cost scales as `N/k` rather than `N/2`:
+For illustration only (not cryptanalysis of any published algorithm), if discrete-log cost scaled as `N/k` rather than `N/2`:
 
 | Assumed cost | secp256k1 | Finney-384 | Finney-512 |
 |---|---:|---:|---:|
@@ -38,7 +38,7 @@ Approximate remaining security if discrete-log cost scales as `N/k` rather than 
 | `N/4` | 64 | 96 | 128 |
 | `N/5` | 51 | 77 | 102 |
 
-Under the rumored `N/3` model, Finney-384 only restores the old 128-bit target with no margin. Under a further `N/4` worsening, Finney-384 falls to 96 bits while Finney-512 still meets 128. That margin is the main reason this draft prefers 512 bits over 384, despite higher verification cost.
+Under that scaling model, Finney-384 at `N/3` only restores the old 128-bit target with no margin, and at `N/4` falls to 96 bits while Finney-512 still meets 128. An unknown attack need not scale linearly with field size or leave `j = 0` / GLV curves unaffected, so this table does not establish a guaranteed security floor; it is a conditional margin argument for preferring 512 bits over 384 despite higher verification cost.
 
 The proposal changes only the curve. Hash functions, the script language, and the signature-digest rules are reused from existing deployed BIPs. Quantum computers are out of scope; this curve gives no protection against them, and defenses against them belong in separate proposals.
 
@@ -98,7 +98,7 @@ To sign `m` with secret key `d` and 64 bytes of auxiliary data `a`:
 * Fail if `Verify(P, m, sig)` fails. This catches computation faults that could leak the key.
 * Return `sig`.
 
-`a` should be fresh randomness. If none is available, 64 zero bytes may be used, as in BIP 340. Reducing a 512-bit hash modulo `n` adds no meaningful bias, because `2^512 − n` is below `2^257`.
+`a` should be fresh randomness. If none is available, 64 zero bytes may be used, as in BIP 340. As in BIP 340, this standalone deterministic/synthetic nonce construction is **not safe** for multisignature or threshold signing protocols, which require dedicated nonce-exchange protocols (such as MuSig2). Reducing a 512-bit hash modulo `n` adds no meaningful bias, because `2^512 − n` is below `2^257`.
 
 `Verify(P, m, sig)` succeeds only if no step below fails:
 
@@ -109,7 +109,7 @@ To sign `m` with secret key `d` and 64 bytes of auxiliary data `a`:
 * Let `R = s⋅G − e⋅Q`.
 * Fail if `R` is the point at infinity, if `y(R)` is odd, or if `x(R) ≠ r`.
 
-Batch verification works the same way as in BIP 340, with these sizes and tags.
+Individual verification (`Verify`) is authoritative for consensus. Batch verification analogous to BIP 340 is an optional implementation optimization and is left unspecified in this draft.
 
 ### Output type
 
@@ -122,35 +122,51 @@ Addresses use Bech32m (BIP 350). Witness version 3 is encoded as the character `
 
 A single-key output is a script output whose script is `<64-byte public key> OP_CHECKSIG`.
 
-Version 3 outputs whose program is not 32 bytes have no meaning under this proposal; they stay spendable by anyone, so later soft forks can use them. A version 3 program wrapped in P2SH also has no meaning, and wallets must not create one.
+Version 3 outputs whose program is not 32 bytes have no meaning under this proposal; they remain unencumbered under BIP 141's unknown witness-program rules, so later soft forks can use them. A version 3 program wrapped in P2SH also has no meaning, and wallets must not create one.
 
 ### Spending rules
 
-These rules apply when an input spends a native version 3 output with a 32-byte program:
+These rules apply when an input spends a native SegWit version 3 output with a 32-byte witness program (`scriptPubKey` is exactly `0x53 0x20` followed by 32 bytes, not wrapped in P2SH; per BIP 141, `scriptSig` must be empty). Validation must be equivalent to performing these steps in order:
 
-* If the witness has at least two elements and the first byte of the last element is `0x50`, the last element is the annex. Remove it, and handle it as BIP 341 does: the signature digest covers it, and no other rule reads it. Wallets should not include an annex until a soft fork gives it a meaning.
-* Fail if the witness stack is now empty.
-* Remove the last element and call it `witnessScript`.
-* Fail if `hash256_Finney512/Script(witnessScript)` is not the program.
-* Run `witnessScript` under the Tapscript rules of BIP 342, with the remaining witness elements as the initial stack, with the changes below. Tapscript rules include `OP_CHECKLOCKTIMEVERIFY`, `OP_CHECKSEQUENCEVERIFY`, `OP_CHECKSIGADD`, `OP_SUCCESSx`, consensus `MINIMALIF`, the stack limits, and the absence of `OP_CHECKMULTISIG`.
+1. **Annex extraction (at most once).** Let `budget` be the serialized size in bytes of the input's **original** witness (including CompactSize prefixes and any annex) plus 50. If the witness has at least two elements and the last element is non-empty with first byte `0x50`, remove it and call it `annex`. Handle `annex` as in BIP 341: the signature digest covers it, and no other rule reads it. Wallets should not include an annex until a soft fork gives it a meaning. *(Note: because there is no control block separating `witnessScript` from annex detection, a `witnessScript` whose first byte is `0x50` / `OP_SUCCESS80` is only parsed as a script if the witness has one element `[witnessScript]` or an explicit annex follows it `[..., witnessScript, annex]`; otherwise `[arg, witnessScript]` treats `witnessScript` as the annex. Wallets must not commit to scripts starting with `0x50`.)*
+2. **Script commitment.** Fail if the remaining witness stack is empty. Remove the last element and call it `witnessScript`. Fail if `hash256_Finney512/Script(witnessScript) ≠ program`.
+3. **`OP_SUCCESSx` pre-scan.** Scan `witnessScript` for `OP_SUCCESSx` opcodes using BIP 342's parsing rules **before** enforcing initial-stack resource limits (including BIP 342's rules for malformed pushes before vs. after `OP_SUCCESSx`). If an `OP_SUCCESSx` is present, validation succeeds immediately.
+4. **Initial stack limits.** With the remaining witness elements as the initial stack, fail if any element exceeds 520 bytes or if the stack has more than 1,000 elements.
+5. **Script execution.** Execute `witnessScript` under the Tapscript execution rules of BIP 342 (including `OP_CHECKLOCKTIMEVERIFY`, `OP_CHECKSEQUENCEVERIFY`, `OP_CHECKSIGADD`, consensus `MINIMALIF`, 520-byte stack-element and 1,000-element stack limits, no legacy 10,000-byte script size limit, `OP_CHECKMULTISIG` and `OP_CHECKMULTISIGVERIFY` failing when executed, and exclusion from the legacy 80,000 block-wide sigops limit), with the signature-opcode changes below.
+6. **Cleanstack.** Fail if execution fails for any reason, or if the final stack does not contain exactly one element that evaluates to true under `CastToBool()`.
 
 #### Changes to Tapscript
 
-**Public keys.** In `OP_CHECKSIG`, `OP_CHECKSIGVERIFY`, and `OP_CHECKSIGADD`, the public key's length decides how it is treated:
+**Public keys.** In `OP_CHECKSIG`, `OP_CHECKSIGVERIFY`, and `OP_CHECKSIGADD`, the public key's byte length determines how it is classified:
 
 | Length | Meaning |
 |---|---|
-| 0 | Script fails, as in BIP 342 |
-| 32, 33, or 65 | Script fails. These are secp256k1 key lengths. |
+| 0 | Script fails immediately, as in BIP 342 |
+| 32, 33, or 65 | Script fails immediately. These are secp256k1 key lengths. |
 | 64 | A public key on this curve |
-| Any other | An unknown key type, which BIP 342 treats as a successful check. Reserved for future soft forks. |
+| Any other | An unknown key type (as in BIP 342): empty signatures follow empty-signature rules below; non-empty signatures deduct from the budget and skip cryptographic verification. Reserved for future soft forks. |
 
-**Signatures.** For a 64-byte key, an empty signature behaves as in BIP 342. A non-empty signature `sig` is checked like this:
+Wallets must validate that Finney-512 public keys are exactly 64 bytes and pass `lift_x` before committing them into scripts; a malformed length such as 63 or 66 bytes is treated as an unknown key type and can be satisfied by any non-empty signature with sufficient witness budget.
 
-* If `sig` is 128 bytes, the hash type is `0x00` and the signature is `sig`.
-* If `sig` is 129 bytes, the hash type is `sig[128]` and the signature is `sig[0:128]`. Fail if the hash type is `0x00`.
-* Fail for any other length.
-* Fail if `Verify(key, digest(hash type), signature)` fails.
+**Signature opcode evaluation.** Executing `OP_CHECKSIG`, `OP_CHECKSIGVERIFY`, or `OP_CHECKSIGADD` must follow this exact order (so that empty signatures never invoke `lift_x` or consume budget):
+
+1. **Stack arguments.** Pop `pubkey` (top of stack); for `OP_CHECKSIGADD`, also pop `n` and decode it as a `CScriptNum` of at most 4 bytes (failing if `len(n) > 4`; minimal numeric encoding is policy under `SCRIPT_VERIFY_MINIMALDATA`, not consensus); pop `sig`. Fail on stack underflow.
+2. **Key-length check.** If `len(pubkey)` is `0`, `32`, `33`, or `65`, fail and terminate script execution immediately (even if `sig` is empty).
+3. **Empty signature.** If `sig` is empty (0 bytes), do **not** deduct from `budget` and do **not** call `lift_x` or `Verify`:
+   * `OP_CHECKSIGVERIFY`: fail and terminate immediately.
+   * `OP_CHECKSIG`: push the empty byte vector (`""`) and continue.
+   * `OP_CHECKSIGADD`: push the minimally serialized `CScriptNum` for `n` and continue.
+4. **Signature budget.** `sig` is non-empty. Subtract `190` from `budget` (applies to both 64-byte keys and unknown key lengths). If `budget < 0`, fail and terminate immediately (`budget == 0` succeeds).
+5. **Cryptographic check (64-byte keys only).** If `len(pubkey) == 64`:
+   * If `len(sig) == 128`, let `hash_type = 0x00` and `raw_sig = sig`.
+   * Else if `len(sig) == 129`, let `hash_type = sig[128]` and `raw_sig = sig[0:128]`; fail and terminate if `hash_type == 0x00`.
+   * Else fail and terminate.
+   * Compute `m = digest(hash_type)` (failing if `hash_type` is undefined or `SIGHASH_SINGLE` has no matching output).
+   * If `Verify(pubkey, m, raw_sig)` fails (including if `lift_x` fails), **fail and terminate script execution immediately** (a non-empty invalid signature never pushes false, even before `OP_NOT`).
+6. **Success push.**
+   * `OP_CHECKSIGVERIFY`: push nothing and continue.
+   * `OP_CHECKSIG`: push `0x01` and continue.
+   * `OP_CHECKSIGADD`: push the minimally serialized `CScriptNum` for `n + 1` and continue.
 
 **Signature digest.** `digest(hash_type) = hash256_Finney512/Sighash(0x00 || SigMsg(hash_type, 1) || ext)`.
 
@@ -158,15 +174,15 @@ These rules apply when an input spends a native version 3 output with a 32-byte 
 
 * `program` (32 bytes).
 * `key_version` (1 byte): `0x00`.
-* `codesep_pos` (4 bytes, little-endian): the position of the last executed `OP_CODESEPARATOR`, or `0xffffffff` if none was executed.
+* `codesep_pos` (4 bytes, little-endian): the 0-indexed opcode position of the last executed `OP_CODESEPARATOR` (counting opcodes in unexecuted branches, with each multi-byte push counting as one opcode, as in BIP 342), or `0xffffffff` if none was executed.
 
-**Signature budget.** BIP 342's validation budget applies with one number changed. The budget starts at the serialized size of the input's witness plus 50, as in BIP 342. Each signature check with a non-empty signature subtracts 190 instead of 50. The script fails if the budget goes below zero.
+*Implementation note:* To avoid quadratic hashing under repeated `OP_CODESEPARATOR` executions, implementations should precompute and cache the transaction-wide `SigMsg` sub-hashes (e.g. in `PrecomputedTransactionData`), per-input `program` and `sha_annex`, and `SIGHASH_SINGLE` output hashes lazily (e.g. in `ScriptExecutionData`), matching Bitcoin Core's BIP 341 architecture.
 
 ## Rationale
 
 ### Why this curve
 
-The curve comes from a published rule that leaves no constants to choose once the size is fixed. The rule scans `p = 2^512 − c` for increasing `c`, and stops when `p` is prime, `p ≡ 7 (mod 12)`, `y² = x³ + 7` has a 512-bit prime number of points, and the quadratic twist has 3 times a prime number of points. The first value that passes is `c = 314258493`.
+The curve comes from a published deterministic search that leaves no arbitrary prime-selection constants once the curve family (`y² = x³ + 7`), field size (512 bits), congruence (`p ≡ 7 mod 12`), and twist criteria are fixed. The rule scans `p = 2^512 − c` for increasing `c`, and stops when `p` is prime, `p ≡ 7 (mod 12)`, `y² = x³ + 7` has a 512-bit prime number of points, and the quadratic twist has 3 times a prime number of points. The first value that passes is `c = 314258493`.
 
 It keeps the properties secp256k1 implementations rely on:
 
@@ -191,7 +207,7 @@ This curve has the same structure as secp256k1: the same equation and the same k
 
 A 64-byte key could be added to Taproot scripts as a new key type, but every Taproot output also has a key path through a secp256k1 key. Even a NUMS internal key becomes spendable if someone can solve its discrete logarithm. A new witness version keeps secp256k1 out of the output entirely.
 
-BIP 360 (Pay-to-Merkle-Root, draft, SegWit version 2) already removes the key path. Putting Finney keys inside BIP 360 would duplicate almost none of the weight savings of this proposal: a single-key spend is about 361 WU here versus roughly the same with a BIP 360 leaf. BIP 360 also gives MAST; this draft does not. The case for a separate version 3 is governance and deployment risk—classical-only review and activation without coupling to BIP 360's quantum-motivated design—not a meaningful efficiency win. This draft stays independent for that reason and remains open to converging on BIP 360 later if that is the cleaner deployment path. Version 3 leaves version 2 free for BIP 360 in the meantime.
+BIP 360 (Pay-to-Merkle-Root, draft, SegWit version 2) already removes the key path. A depth-zero BIP 360 control block adds only 2 serialized witness bytes and provides MAST and leaf versioning without consuming another SegWit version. While unknown key types in Tapscript `0xc0` can be upgraded by soft fork to enforce 64-byte keys (and must not be deployed before such a soft fork, as `0xc0` treats them as unknown keys), a dedicated leaf version is cleaner for the changed validation budget and secp256k1 key-rejection rules. The case for a separate version 3 is governance and deployment independence—classical-only review and activation without coupling to BIP 360's quantum-motivated design—not a meaningful efficiency win. This draft stays independent for that reason, while recognizing that converging on a BIP 360 leaf version may be the cleaner deployment path if BIP 360 advances first. Version 3 leaves version 2 free for BIP 360 in the meantime.
 
 ### Why one output type
 
@@ -201,7 +217,7 @@ Storing a hash rather than the key is required anyway: a witness program can be 
 
 ### Why the hashes stay SHA-256
 
-The concern behind this proposal is the curve, not the hash functions. The witness program, the `SigMsg` sub-hashes, and the final digest are SHA-256, as in Taproot. The signed digest is 32 bytes, as in Taproot. The reference code matches the BIP 341 test vectors for `SigMsg` and the final digest.
+The concern behind this proposal is the curve, not the hash functions. The witness program, the `SigMsg` sub-hashes, and the final digest are SHA-256, as in Taproot. The signed digest is 32 bytes, as in Taproot. The reference code follows BIP 341's `SigMsg` serialization (with `ext_flag = 1`, `Finney512/Sighash`, and the Finney extension).
 
 That does not make the whole construction "256-bit secure" in every sense. Under conventional assumptions the curve aims at 256-bit discrete-log security; SHA-256 still offers 128-bit collision resistance and 256-bit preimage resistance. The goal of this proposal is to restore at least Bitcoin's historical 128-bit classical target under weaker discrete-log assumptions, not to advertise uniform 256-bit security across every component.
 
@@ -230,7 +246,9 @@ Same-machine measurements on an AMD Ryzen 9 7945HX (Linux x86_64) comparing `lib
 
 `libsecp256k1`'s `schnorrsig_verify` benchmark includes `xonly_pubkey_parse`, so the apples-to-apples total for `finneycurves` is `ParsePublicKey + SchnorrVerify`. These are implementation-specific measurements for pure Go on one x86_64 desktop CPU. They are not a claim about C/assembly performance, ARM, or low-end hardware. A consensus-quality implementation must be benchmarked on those platforms before activation.
 
-BIP 342 starts the budget at witness size plus 50 and charges 50 per non-empty signature check. This proposal keeps the plus-50 allowance and charges 190 per check. Keeping the allowance at 50 matters: raising it to 190 would give each input nearly a free check and would break a simple `4,000,000 / 190` block bound as input count grows. With plus 50 and a cost of 190, a single-key spend (197 witness bytes) still has enough budget for its one check, and the worst-case number of checks in a full block is about 21,050. At the pure-Go 157.2 µs figure above, that is about 3.31 s single-threaded, versus about 2.15 s for BIP 342's ~80,000 secp256k1 checks at 26.9 µs. Whether that gap is acceptable depends on optimized implementations and broader hardware, not on this one Go benchmark.
+BIP 342 starts the budget at witness size plus 50 and charges 50 per non-empty signature check. This proposal keeps the plus-50 allowance and provisionally charges 190 per check. Keeping the allowance at 50 matters: raising it to 190 would give each input nearly a free check and would break a simple `4,000,000 / 190` block bound as input count grows. With plus 50 and a cost of 190, a single-key spend (197 witness bytes, 247 budget) and standard `CHECKSIGADD` multisigs (~195 witness bytes per signer) fit naturally without padding, and the worst-case number of checks in a full block is about 21,050.
+
+On the pure-Go benchmark above (`157.2 µs` vs. `26.9 µs`), strict CPU parity with BIP 342's 50 would require roughly `292` units per check. With a `+50` allowance that would reject a normal single-key spend; raising the allowance to `+95` (still below the 164 WU minimum stripped input cost, preserving the block bound) would let a single-key spend pass at `292` but would still require padding for `CHECKSIGADD` multisigs. At `190` with `+50`, worst-case full-block verification is about 3.31 s single-threaded versus about 2.15 s for BIP 342's ~80,000 secp256k1 checks (+54%). Whether `190` is the right final constant depends on optimized C/assembly implementations and adversarial benchmarks (distinct uncached keys, single huge input defeating input-level parallelism, late-failing invalid blocks, and low-end ARM/x86 hardware), not on this single Go benchmark.
 
 ### Lightning
 
@@ -258,21 +276,22 @@ This draft can be reviewed as a consensus specification now: output type, signat
 
 ## Backward compatibility
 
-This is a soft fork. Nodes that don't upgrade treat version 3 outputs as spendable by anyone and keep following the chain. Existing outputs are unchanged. Moving coins to this curve means spending them to a version 3 output. Wallets that follow BIP 350 can already send to `bc1r` addresses.
+This is a soft fork. Nodes that don't upgrade treat version 3 outputs under BIP 141's existing unknown witness-program rules (generally anyone-can-spend, aside from BIP 141's false-valued program exception) and keep following the chain. Existing outputs of other types (legacy, P2SH, SegWit v0, and Taproot) are unchanged; any pre-existing native version 3, 32-byte witness programs become subject to these spending rules upon activation. Moving coins to this curve means spending them to a version 3 output after activation. Although wallets that follow BIP 350 can already encode `bc1r` addresses, wallets **must not** send funds to `bc1r` outputs before the soft fork is activated and buried under sufficient confirmations, because pre-activation (or reorged) version 3 outputs are unencumbered under existing consensus rules.
 
 ## Reference implementation and test vectors
 
-`bip-big-beautiful-curve/reference.py` implements the curve, signing, verification, the output program, the signature digest, and addresses. Its digest code reproduces all seven key-path `sigMsg` and `sigHash` values in BIP 341's `wallet-test-vectors.json`. It does not execute scripts or enforce the signature budget. A consensus implementation is required before this proposal can be considered complete.
+`bip-big-beautiful-curve/reference.py` implements the curve, signing, verification, the output program, the signature digest, and addresses. Its `sigmsg_prefix` and `sigmsg_input` functions follow BIP 341's `SigMsg` serialization (with `ext_flag = 1`, `Finney512/Sighash`, and the Finney extension). It is written for clarity rather than performance: it does not precompute/cache sighash sub-hashes, execute scripts, or enforce the signature budget. A consensus implementation with full script-interpreter and negative validation vectors is required before this proposal can be considered complete.
 
 `bip-big-beautiful-curve/vectors.json` is generated by that script and contains:
 
-* Signature cases: one valid signature, made with a key whose point has an odd y-coordinate, and seven invalid ones: a flipped byte, `r = p`, `s = n`, a nonce point with odd y, and public keys at `x = 0`, `x = 1`, and `x = p`.
-* Spend cases: a single-key spend with hash type `0x00` (a 128-byte signature), the same with `SIGHASH_ANYONECANPAY | SIGHASH_SINGLE` (a 129-byte signature), and a script with a 144-block relative timelock. Each case gives the transaction, the script, the program, the address, the digest, and the witness.
+* Signature cases: three valid signatures made with a key whose point has an odd y-coordinate (a 3-byte message, an empty message, and a 140-byte message longer than a SHA-512 block), and seven invalid ones: a flipped byte, `r = p`, `s = n`, a nonce point with odd y, and public keys at `x = 0`, `x = 1`, and `x = p`.
+* Spend cases: a single-key spend with hash type `0x00` (a 128-byte signature), the same with `SIGHASH_ANYONECANPAY | SIGHASH_SINGLE` (a 129-byte signature), a single-key spend with an annex (`spend_type = 3` and `sha_annex`), a single-key spend with `SIGHASH_SINGLE`, an annex, and `OP_CODESEPARATOR` at opcode position 0, and a script with a 144-block relative timelock. Each case gives the transaction (with `tx.input.txid` in wire/internal byte order, hashed as given, and `annex` as raw bytes including the `0x50` prefix without the CompactSize length), the script, the program, the address, the digest, and the witness.
 
 The curve parameters are taken from Olaoluwa Osuntokun's [`Roasbeef/finneycurves`](https://github.com/Roasbeef/finneycurves) repository at commit `41a059df945280752bc9578a394bfcdfa5e3d534` ([`secp512k1-candidate.md`](https://github.com/Roasbeef/finneycurves/blob/41a059df945280752bc9578a394bfcdfa5e3d534/docs/wiki/curves/secp512k1-candidate.md)).
 
 ## Changelog
 
+* 0.4.2 (2026-12-15): Expanded `vectors.json` coverage (non-symmetric prevout txids with explicit wire byte order, empty and >128-byte signature messages, annex spend, and `SIGHASH_SINGLE` + annex + `OP_CODESEPARATOR`). Specified exact SegWit v3 validation entry point, signature-opcode evaluation order (empty signatures skip `lift_x` and budget), `0x50`/`OP_SUCCESS80` annex interaction, sighash precomputation requirement, multisig nonce warning, non-normative batch-verification status, and pre-activation `bc1r` safety warnings. Tightened BIP 360, curve-selection, and budget-parity rationale.
 * 0.4.1 (2026-12-13): Added signing-device and enterprise hardware support tradeoffs to Rationale.
 * 0.4.0 (2026-12-11): Fixed the signature budget to keep BIP 342's plus-50 allowance while charging 190 per check. Added the `N/k` security table and the `N/4` case for preferring 512 over 384. Expanded Lightning rationale around counterparty-exposed keys. Clarified SHA-256 security levels, BIP 360 tradeoffs, benchmark scope, and specification-versus-activation readiness.
 * 0.3.0 (2026-12-11): Reduced the outputs to one 32-byte script-hash type. Reused BIP 341's signature digest and SHA-256 hashes, keeping SHA-512 only inside the signature scheme. Renamed the tags to `Finney512/`. Rejected secp256k1 key lengths in scripts. Set the signature budget charge at 190 based on same-machine benchmarks against `libsecp256k1`. Added invalid-signature vectors. Cited John D. Cook and `Roasbeef/finneycurves` directly.

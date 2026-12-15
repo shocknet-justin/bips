@@ -29,6 +29,7 @@ assert (GY * GY - (GX * GX * GX + 7)) % P == 0
 assert GY % 2 == 0
 
 WITNESS_VERSION = 3
+OP_CODESEPARATOR = 0xAB
 OP_CHECKSIG = 0xAC
 HASH_TYPES = {0x00, 0x01, 0x02, 0x03, 0x81, 0x82, 0x83}
 
@@ -220,6 +221,8 @@ def sigmsg_input(tx, spent, index, hash_type, annex):
 def sighash(tx, spent, index, hash_type, witness_script, annex=None, codesep=0xFFFFFFFF):
     if hash_type not in HASH_TYPES:
         raise ValueError("undefined hash_type")
+    if annex is not None and (len(annex) == 0 or annex[0] != 0x50):
+        raise ValueError("annex must be non-empty and start with 0x50")
     if hash_type & 3 == 3 and index >= len(tx["outputs"]):
         raise ValueError("SIGHASH_SINGLE without a matching output")
     ext = script_program(witness_script) + b"\x00" + codesep.to_bytes(4, "little")
@@ -265,37 +268,45 @@ def signature_vectors():
     secret = 2
     pubkey = pubkey_gen(secret)
     msg = b"BBC"
+    long_msg = bytes(range(140))
     sig = sign(secret, msg)
     flipped = sig[:-1] + bytes([sig[-1] ^ 1])
     cases = [
-        (pubkey, sig, True, "valid; 2*G has odd y, so the signer negates the key"),
-        (pubkey, flipped, False, "last byte of s flipped"),
-        (pubkey, bytes64(P) + sig[64:], False, "r = p"),
-        (pubkey, sig[:64] + bytes64(N), False, "s = n"),
-        (pubkey, odd_nonce_signature(secret, msg), False, "R has odd y"),
-        (bytes64(0), sig, False, "public key x = 0 is not on the curve"),
-        (bytes64(1), sig, False, "public key x = 1 is not on the curve"),
-        (bytes64(P), sig, False, "public key x = p is out of range"),
+        (pubkey, msg, sig, True, "valid; 2*G has odd y, so the signer negates the key"),
+        (pubkey, b"", sign(secret, b""), True, "valid; empty message"),
+        (pubkey, long_msg, sign(secret, long_msg), True,
+         "valid; 140-byte message (> 128-byte SHA-512 block)"),
+        (pubkey, msg, flipped, False, "last byte of s flipped"),
+        (pubkey, msg, bytes64(P) + sig[64:], False, "r = p"),
+        (pubkey, msg, sig[:64] + bytes64(N), False, "s = n"),
+        (pubkey, msg, odd_nonce_signature(secret, msg), False, "R has odd y"),
+        (bytes64(0), msg, sig, False, "public key x = 0 is not on the curve"),
+        (bytes64(1), msg, sig, False, "public key x = 1 is not on the curve"),
+        (bytes64(P), msg, sig, False, "public key x = p is out of range"),
     ]
     out = []
-    for pk, s, expected, comment in cases:
-        assert verify(pk, msg, s) == expected, comment
-        out.append({"pubkey": pk.hex(), "message": msg.hex(), "signature": s.hex(),
+    for pk, m, s, expected, comment in cases:
+        assert verify(pk, m, s) == expected, comment
+        out.append({"pubkey": pk.hex(), "message": m.hex(), "signature": s.hex(),
                     "valid": expected, "comment": comment})
     return {"secret": bytes64(secret).hex(), "aux": "00" * 64, "cases": out}
 
 
-def spend_vector(secret, witness_script, txin, txout, hash_type, comment):
+def spend_vector(secret, witness_script, txin, txout, hash_type, comment,
+                 annex=None, codesep=0xFFFFFFFF):
     pubkey = pubkey_gen(secret)
     spk = output_script(witness_script)
     tx = {"version": 2, "locktime": 0, "inputs": [txin], "outputs": [txout]}
     spent = [{"amount": 100000, "script": spk}]
-    digest = sighash(tx, spent, 0, hash_type, witness_script)
+    digest = sighash(tx, spent, 0, hash_type, witness_script, annex=annex, codesep=codesep)
     sig = sign(secret, digest)
     assert verify(pubkey, digest, sig)
     if hash_type:
         sig += bytes([hash_type])
-    return {
+    witness = [sig.hex(), witness_script.hex()]
+    if annex is not None:
+        witness.append(annex.hex())
+    vec = {
         "comment": comment,
         "secret": bytes64(secret).hex(),
         "pubkey": pubkey.hex(),
@@ -313,8 +324,13 @@ def spend_vector(secret, witness_script, txin, txout, hash_type, comment):
         },
         "hash_type": hash_type,
         "sighash": digest.hex(),
-        "witness": [sig.hex(), witness_script.hex()],
+        "witness": witness,
     }
+    if annex is not None:
+        vec["annex"] = annex.hex()
+    if codesep != 0xFFFFFFFF:
+        vec["codesep_pos"] = codesep
+    return vec
 
 
 def single_key_script(pubkey):
@@ -328,21 +344,31 @@ def csv_144_script(pubkey):
 
 
 def spend_vectors():
-    txin = {"txid": bytes.fromhex("11" * 32), "index": 0, "sequence": 0xFFFFFFFF}
+    txin = {"txid": bytes(range(0x01, 0x21)), "index": 0, "sequence": 0xFFFFFFFF}
     txout = {"amount": 90000, "script": bytes.fromhex("0014" + "22" * 20)}
     key1 = single_key_script(pubkey_gen(1))
-    csv_in = {"txid": bytes.fromhex("33" * 32), "index": 1, "sequence": 144}
+    codesep_key1 = bytes([OP_CODESEPARATOR]) + key1
+    csv_in = {"txid": bytes(range(0x21, 0x41)), "index": 1, "sequence": 144}
     csv_out = {"amount": 95000, "script": bytes.fromhex("0014" + "44" * 20)}
+    annex = bytes.fromhex("50010203")
     return [
         spend_vector(1, key1, txin, txout, 0x00, "single key, SIGHASH_DEFAULT, 128-byte signature"),
         spend_vector(1, key1, txin, txout, 0x83, "single key, ANYONECANPAY|SINGLE, 129-byte signature"),
+        spend_vector(1, key1, txin, txout, 0x00,
+                     "single key, SIGHASH_DEFAULT, with annex (spend_type = 3)", annex=annex),
+        spend_vector(1, codesep_key1, txin, txout, 0x03,
+                     "single key, SIGHASH_SINGLE with annex and OP_CODESEPARATOR at pos 0",
+                     annex=annex, codesep=0),
         spend_vector(3, csv_144_script(pubkey_gen(3)), csv_in, csv_out, 0x00,
                      "relative timelock of 144 blocks, then key 3"),
     ]
 
 
 def main():
+    assert point_add(point_mul(N - 1, G), G) is None
     vectors = {
+        "txid_byte_order": "wire (internal byte order, hashed as given without reversal)",
+        "annex_format": "raw bytes including 0x50 prefix, excluding CompactSize length",
         "generator": {"x": bytes64(GX).hex(), "y": bytes64(GY).hex()},
         "signatures": signature_vectors(),
         "spends": spend_vectors(),
